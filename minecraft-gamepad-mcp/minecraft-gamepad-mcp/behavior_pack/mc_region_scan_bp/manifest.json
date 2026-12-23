@@ -1,0 +1,26 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "MC Region Scan Bridge",
+    "description": "Chat command #scan dumps every block in the current chunk (or a radius) to ContentLog for external analysis.",
+    "uuid": "c9a6e4b1-8d2f-47a3-b5e8-1f6d9a2c4001",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 0]
+  },
+  "modules": [
+    {
+      "description": "Region block scanner script",
+      "type": "script",
+      "language": "javascript",
+      "uuid": "c9a6e4b1-8d2f-47a3-b5e8-1f6d9a2c4002",
+      "version": [1, 0, 0],
+      "entry": "scripts/main.js"
+    }
+  ],
+  "dependencies": [
+    {
+      "module_name": "@minecraft/server",
+      "version": "1.14.0"
+    }
+  ]
+}
