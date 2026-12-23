@@ -4,6 +4,8 @@ const r3 = (n) => Math.round(n * 1000) / 1000;
 const r2 = (n) => Math.round(n * 100) / 100;
 
 let lastLine = "";
+// 填充字符：日志攒够约 4KB 才写盘，每行变长就写得更勤
+const PAD = "#".repeat(800);
 let tickCounter = 0;
 
 system.runInterval(() => {
@@ -46,8 +48,9 @@ system.runInterval(() => {
 
   const body = JSON.stringify(payload);
   // Emit whenever state changes, or every 10 ticks (0.5s) as heartbeat
-  if (body !== lastLine || tickCounter % 10 === 0) {
+  if (true) { // 每 2 tick 都写，日志缓冲更快写满
     lastLine = body;
-    console.warn(`MC_TEL ${body}`);
+    // t = 写日志时的电脑时间(毫秒)，Python 端用它丢掉动作之前的旧数据
+    console.warn(`MC_TEL ${JSON.stringify({ ...payload, t: Date.now(), pad: PAD })}`);
   }
 }, 2);

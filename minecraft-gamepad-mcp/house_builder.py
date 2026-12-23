@@ -275,7 +275,8 @@ class Controller:
         self.turn_right_90()
         self.turn_right_90()
 
-    def look_to(self, target_yaw: float, target_pitch: float = 0.0, tol: float = 1.5) -> bool:
+    def look_to(self, target_yaw: float, target_pitch: float = 0.0, tol: float = 1.5,
+                **extra) -> bool:
         """Turn camera to exact (yaw, pitch) via Behavior Pack telemetry if available."""
         if self.dry_run:
             self._total_actions += 1
@@ -287,7 +288,7 @@ class Controller:
             sens = 90.0 / self.ms_per_90
             ok, msg = closed_loop_look_to(
                 target_yaw, target_pitch, tol_deg=tol, sensitivity=sens,
-                rates=self.turn_rates,
+                rates=self.turn_rates, **extra,
             )
             self._total_actions += 1
             if self.verbose:
@@ -372,6 +373,7 @@ class Builder:
     """Maintains player state and translates building goals into controller actions."""
 
     def __init__(self, ctrl: Controller, state: PlayerState):
+        self.last_sample = None  # sample taken right after the last placement
         self.ctrl = ctrl
         self.state = state
 
@@ -604,19 +606,44 @@ class Builder:
         """Re-center before building: level camera, snap to nearest cardinal,
         walk to the center of the current block, and lock the build origin
         from LIVE position + camera instead of a stale floor() guess."""
-        if self.ctrl.dry_run or not self.ctrl.has_telemetry:
+        if self.ctrl.dry_run:
             return
-        cur = self.sync_telemetry()
+        if not self.ctrl.has_telemetry:
+            print("  [anchor] 没有遥测：跳过站位/镜头归中（开环模式可能跑偏）")
+            return
+        cur = poll_telemetry(settle_s=0.0, max_age_s=60.0)
         if cur is None:
-            return
-        self.ctrl.look_to(cur.yaw, 0.0, tol=1.5)
-        snapped = int(round((cur.yaw % 360.0) / 90.0) * 90) % 360
-        self.ctrl.look_to(float(snapped), 0.0, tol=1.5)
-        self.goto_point(
-            math.floor(cur.x) + 0.5, math.floor(cur.z) + 0.5, tol=0.18
-        )
-        self.sync_telemetry()
+            raise SystemExit("[anchor] 读不到最新遥测，停止建造。")
+        self.state.sync(cur)  # sets facing to the nearest cardinal
+        if not self.center_on_block(math.floor(cur.x), math.floor(cur.z)):
+            raise SystemExit("[anchor] 起点归中失败，停止建造（避免整栋房子偏移）。")
         print(f"  [anchor] origin locked: {self.state.report()}")
+
+    def center_on_block(
+        self, bx: int, bz: int, tol: float = 0.18, tries: int = 3
+    ) -> bool:
+        """Stand at the center of block (bx, bz), then reset the camera.
+
+        Camera goes to the current cardinal facing with pitch 0.  Both are
+        verified against telemetry newer than the last stick pulse.
+        """
+        if self.ctrl.dry_run or not self.ctrl.has_telemetry:
+            return False
+        yaw = wrap_deg(float(self.state.facing))
+        for _ in range(tries):
+            check_abort()
+            self.goto_point(bx + 0.5, bz + 0.5, tol=tol, keep_facing=True)
+            aimed = self.ctrl.look_to(yaw, 0.0, tol=1.5)
+            cur = poll_telemetry(settle_s=0.15, max_age_s=60.0)
+            if cur is None:
+                continue
+            off = math.hypot(bx + 0.5 - cur.x, bz + 0.5 - cur.z)
+            if aimed and off <= tol:
+                self.state.sync(cur)
+                print(f"  [center] OK 偏移={off:.2f} 格 yaw={cur.yaw:.1f} pitch={cur.pitch:.1f}")
+                return True
+            print(f"  [center] 重试：偏移={off:.2f} 格，镜头到位={aimed}")
+        return False
 
     def build_floor(self, width: int, depth: int) -> None:
         """Place a flat floor patch (for open-loop/platform testing)."""
@@ -721,6 +748,135 @@ class Builder:
                 out.append((bx, bz, delta_to_face[(dx, dz)], bx - dx, bz - dz))
         return out
 
+    # -- 5x5 walls only, built from the center ------------------------------
+
+    def fresh(self) -> TelemetrySample | None:
+        return poll_telemetry(settle_s=0.0, max_age_s=60.0)
+
+    def place_checked(self, target: Vec3, rounds: int = 2,
+                      on_retry=None) -> bool:
+        """Place ``target`` against any neighbour face visible from here.
+
+        If the crosshair is already on a suitable face it pulls the trigger
+        at once; otherwise it turns until the raycast is on such a face.
+        """
+        want = (target.x, target.y, target.z)
+
+        def on_face(s) -> bool:
+            if not s.hit or s.hit[3] not in FACE_NORMAL:
+                return False
+            n = FACE_NORMAL[s.hit[3]]
+            return tuple(s.hit[i] + n[i] for i in range(3)) == want
+
+        cur = self.last_sample or self.fresh()
+        self.last_sample = None
+        for attempt in range(rounds):
+            if attempt:
+                if on_retry:
+                    on_retry()
+                cur = self.fresh()
+            if cur is None:
+                return False
+            if cur.hit and tuple(cur.hit[:3]) == want:
+                self.last_sample = cur
+                return True  # already there
+
+            faces = []
+            for name, n in FACE_NORMAL.items():
+                anchor = tuple(want[i] - n[i] for i in range(3))
+                center = face_center(*anchor, name)
+                eye = (cur.hx, cur.hy, cur.hz)
+                if sum((eye[i] - center[i]) * n[i] for i in range(3)) > 0.05:
+                    faces.append((name != "Up", math.dist(eye, center), center, n))
+            faces.sort()
+
+            for _, _, center, n in faces:
+                points = [center]
+                if attempt:  # second round: also try off-center points
+                    for axis in (i for i in range(3) if n[i] == 0):
+                        for k in (0.3, -0.3):
+                            p = list(center)
+                            p[axis] += k
+                            points.append(tuple(p))
+                for point in points:
+                    check_abort()
+                    if not on_face(cur):
+                        yaw, pitch = aim_angles(cur.hx, cur.hy, cur.hz, *point)
+                        out: dict = {}
+                        self.ctrl.look_to(yaw, pitch, tol=1.5, sample=cur,
+                                          stop_when=on_face, out=out)
+                        cur = out.get("sample") or self.fresh()
+                        if cur is None:
+                            return False
+                    if on_face(cur):
+                        self.ctrl.place_block(hold_ms=120 + 100 * attempt)
+                        cur = self.fresh()
+                        if cur is None:
+                            return False
+                        if cur.hit and tuple(cur.hit[:3]) == want:
+                            self.last_sample = cur
+                            return True
+                        break  # trigger did not take: next round
+                else:
+                    continue
+                break
+        return False
+
+    def build_walls(self, size: int = 5, height: int = 2) -> None:
+        """Walls only. Stand at the center and never walk; just turn the camera.
+
+        height is limited to 2: that is what can be seen from the ground.
+        """
+        self.anchor_start()
+        cx, y0, cz = self.state.pos.x, self.state.pos.y, self.state.pos.z
+        r = size // 2
+        front = FACING_STEP[self.state.facing]
+        door = (front.x * r, front.z * r)
+
+        ring = [(x, z) for x in range(-r, r + 1) for z in range(-r, r + 1)
+                if max(abs(x), abs(z)) == r and (x, z) != door]
+        # corners first (neighbours would hide them), then clockwise
+        ring.sort(key=lambda c: (abs(c[0]) + abs(c[1]) != 2 * r,
+                                 math.atan2(c[1], c[0])))
+        layers = min(height, 2)
+        total = layers * len(ring)
+
+        print(f"\n[计划] {size}x{size} 围墙，高 {layers}，门在正前方，共 {total} 块")
+        print(f"[计划] 你站在中心 ({cx},{y0},{cz})，全程不走动")
+        if self.ctrl.dry_run:
+            return
+        if not self.ctrl.has_telemetry:
+            raise SystemExit("没有遥测，无法建墙。")
+
+        def recenter():
+            self.center_on_block(cx, cz)
+
+        done, failed = 0, []
+        for h in range(layers):
+            queue = [Vec3(cx + x, y0 + h, cz + z) for x, z in ring]
+            deferred: set = set()
+            while queue:
+                t = queue.pop(0)
+                if self.place_checked(t, on_retry=recenter):
+                    done += 1
+                    print(f"  [{done}/{total}] 第{h + 1}层 ({t.x},{t.y},{t.z}) OK")
+                    continue
+                corner = abs(t.x - cx) == r and abs(t.z - cz) == r
+                if corner and t not in deferred:
+                    # keep the neighbours empty so the corner stays visible
+                    near = [q for q in queue
+                            if abs(q.x - t.x) + abs(q.z - t.z) == 1]
+                    queue = [q for q in queue if q not in near] + [t] + near
+                    deferred.add(t)
+                    print(f"  角落 ({t.x},{t.y},{t.z}) 没放上，先不放它旁边的，稍后再来")
+                else:
+                    failed.append(t)
+                    print(f"  ({t.x},{t.y},{t.z}) 失败")
+
+        print(f"\n[结果] 成功 {done}/{total}")
+        for t in failed:
+            print(f"  缺：({t.x},{t.y},{t.z})")
+
     def build_simple_house(self, width: int = 5, depth: int = 5, height: int = 3) -> None:
         """Build a hollow rectangular house with walls, doorway, and roof.
 
@@ -782,6 +938,7 @@ class Builder:
             # Build temporary step height = layer - 1 at step_pos so eye > by
             need_y = by - 1
             self.goto_point(step_pos.x + 0.5, step_pos.z + 0.5, tol=0.28)
+            self.center_on_block(step_pos.x, step_pos.z)  # 垫高前归中
             cur_s = self.sync_telemetry()
             cur_y = math.floor(cur_s.y) if cur_s else self.state.pos.y
             if cur_y < need_y:
@@ -813,6 +970,7 @@ class Builder:
         ry = y0 + height
         print(f"\n[ROOF] y={ry}")
         self.goto_point(step_pos.x + 0.5, step_pos.z + 0.5, tol=0.28)
+        self.center_on_block(step_pos.x, step_pos.z)  # 垫高前归中
         cur_s = self.sync_telemetry()
         cur_y = math.floor(cur_s.y) if cur_s else self.state.pos.y
         if cur_y < ry:
@@ -853,7 +1011,7 @@ class Builder:
 # ---------------------------------------------------------------------------
 
 PLANS = {
-    "simple5x5": lambda b: b.build_simple_house(5, 5, 3),
+    "simple5x5": lambda b: b.build_walls(5, 2),
     "simple7x7": lambda b: b.build_simple_house(7, 7, 4),
     "tower3x3":  lambda b: b.build_simple_house(3, 3, 6),
     "platform":  lambda b: b.build_floor(5, 5),

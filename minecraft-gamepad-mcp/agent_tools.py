@@ -254,6 +254,9 @@ def closed_loop_look_to(
     max_iters: int = 10,
     sensitivity: float | None = None,
     rates: dict[str, float] | None = None,
+    sample=None,
+    stop_when=None,
+    out: dict | None = None,
 ) -> tuple[bool, str]:
     """Turn camera using live Behavior Pack telemetry until within ``tol_deg``.
 
@@ -273,12 +276,17 @@ def closed_loop_look_to(
     target_yaw = wrap_deg(target_yaw)
     target_pitch = max(-89.5, min(89.5, target_pitch))
 
-    sample = read_telemetry(max_age_s=2.5)
+    if sample is None:  # caller may pass a sample taken after its last pulse
+        sample = poll_telemetry(settle_s=0.0, max_age_s=2.5)
     if sample is None:
         return False, "No live telemetry found; cannot run closed-loop look_to."
 
     for step in range(max_iters):
         check_abort()
+        if out is not None:
+            out["sample"] = sample
+        if stop_when is not None and stop_when(sample):
+            return True, f"Crosshair already on target after {step} steps"
         yaw_err = wrap_deg(target_yaw - sample.yaw)
         pitch_err = target_pitch - sample.pitch
         max_err = max(abs(yaw_err), abs(pitch_err))
@@ -294,8 +302,9 @@ def closed_loop_look_to(
         defl = 1.0 if max_err > 10.0 else 0.5
         rate = max(0.02, rate_full if defl == 1.0 else rate_half)
 
-        yaw_ms = abs(yaw_err) / rate if abs(yaw_err) > tol_deg * 0.5 else 0.0
-        pitch_ms = abs(pitch_err) / rate if abs(pitch_err) > tol_deg * 0.5 else 0.0
+        # rate is per unit deflection, so a half-stick pulse must be 2x longer
+        yaw_ms = abs(yaw_err) / (rate * defl) if abs(yaw_err) > tol_deg * 0.5 else 0.0
+        pitch_ms = abs(pitch_err) / (rate * defl) if abs(pitch_err) > tol_deg * 0.5 else 0.0
         total_ms = max(yaw_ms, pitch_ms)
         if total_ms < 1.0:
             break
@@ -329,6 +338,8 @@ def closed_loop_look_to(
                 else:
                     rate_half = 0.4 * rate_half + 0.6 * obs
         sample = after
+        if out is not None:
+            out["sample"] = sample
 
     rates["full"], rates["half"] = rate_full, rate_half
     yaw_err = wrap_deg(target_yaw - sample.yaw)

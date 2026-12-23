@@ -171,7 +171,7 @@ python house_builder.py --plan simple5x5
 
 | Plan | 大小 | 描述 |
 |---|---|---|
-| `simple5x5` | 5×5×3 | 标准小屋，前墙留门洞 |
+| `simple5x5` | 5×5×2 | 只建围墙，站在中心，正前方留门（30 块） |
 | `simple7x7` | 7×7×4 | 大一点的房子 |
 | `tower3x3` | 3×3×6 | 高塔 |
 | `platform` | 5×5 | 只铺地板（测试用） |
@@ -282,3 +282,94 @@ A:
 **Q: `MS_PER_90` 怎么和 `MC_SENSITIVITY` 的关系？**  
 A: 两者互相对应。`MC_SENSITIVITY = 90 / MS_PER_90`。  
 比如 `MS_PER_90=500` ↔ `MC_SENSITIVITY=0.18`。两者设一个就行，`house_builder.py` 用 `MS_PER_90`，`gamepad_bridge.py` 用 `MC_SENSITIVITY`。
+
+---
+
+## 给 AI 的操控指南
+
+原则见 [AI_PROMPT.md](AI_PROMPT.md)：AI 用基础操作自己写程序。`house_builder.py` 里的全自动方案只供测试。
+
+### 开始之前
+1. 开着 `start-gamepad-bridge.cmd`。
+2. 装好行为包并进入世界：`python agent_tools.py install-bp --attach --enable-log`，然后重启 Minecraft。
+3. 手上拿着要放的方块。
+
+### 首选工具（MCP）
+这些工具会读游戏里的实时位置和准星，自动确认结果。
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `get_position` | 无 | 当前位置、朝向、准星指着的方块 |
+| `goto` | `x, z` | 直线走到该格中心；能跳 1 格，不会绕路 |
+| `place_block` | `x, y, z` | 自动瞄准可贴放的面，对准后才放 |
+| `place_blocks` | `blocks: [[x,y,z], ...]` | 按顺序放，一次最多 8 块 |
+
+其他工具（`move`、`look`、`trigger`、`button` 等）是原始手柄输入，不带反馈，只在上面做不到时使用。
+
+### Xbox 手柄全部可用输入
+按键用 `button` 工具：`{"button": "a", "action": "tap"}`。`action` 可为 `tap`、`press`、`release`。
+下表的游戏功能是基岩版默认键位，玩家改过设置的话以游戏内为准。
+
+| 输入 | 工具写法 | 游戏内默认功能 |
+|---|---|---|
+| 左摇杆 | `move` `x, y` | 走动 |
+| 右摇杆 | `look` `x, y, duration_ms` | 转镜头 |
+| LT | `trigger` `left` | 放置 / 使用 |
+| RT | `trigger` `right` | 攻击 / 挖掘 |
+| A | `a` | 跳跃；创造模式上升 |
+| B | `b` | 潜行；飞行时下降 |
+| X | `x` | 合成 |
+| Y | `y` | 物品栏 |
+| LB / RB | `lb` / `rb` | 快捷栏左移 / 右移 |
+| 按下左摇杆 | `ls` | 疾跑 |
+| 按下右摇杆 | `rs` | 潜行 / 缓慢下降 |
+| 十字键上 | `dpadup` | 切换视角 |
+| 十字键下 | `dpaddown` | 丢弃物品 |
+| 十字键左 | `dpadleft` | 表情 |
+| 十字键右 | `dpadright` | 聊天 |
+| 菜单键 | `start` | 打开游戏菜单 |
+| 视图键 | `back` | 玩家列表 |
+
+Xbox 西瓜键（Guide）不支持。`trigger` 和 `press` 会一直按住，用完要设回 0、`release` 或调用 `neutral`。组合动作用 `combo`。
+
+### 键盘
+本项目**没有**给 AI 的键盘操控接口。程序内部只会用 Esc 来恢复游戏，用户按 Esc 用于急停。AI 只用手柄输入。
+
+### 坐标
+`x` 东为正，`z` 南为正，`y` 向上。先调用 `get_position`，用返回的 `block=(x,y,z)` 推算目标。脚下地面是 `y-1`，地面上第一层方块是 `y`。
+
+### 放置规则
+- 目标必须挨着已有方块，约 4 格以内，视线不被挡住。
+- 不能放在自己站的位置。
+- 先放远处和角落，再放会挡住它们的方块；先下层后上层。
+
+### 结果处理
+每个工具返回文字。看到 `FAILED` 或 `STOPPED` 时先 `get_position`，换位置后再试，最多 2 次，仍失败就告诉用户。
+
+### 自己写程序
+放在 `my_scripts/` 文件夹，例如 `my_scripts/row.py`：
+
+```python
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+from agent_tools import arm_escape_abort
+from smart import run
+from telemetry import poll_telemetry
+
+arm_escape_abort()                      # 按 Esc 立即停止
+me = poll_telemetry(max_age_s=60.0)     # me.x, me.y, me.z, me.yaw, me.pitch, me.hit
+if me is None:
+    raise SystemExit("读不到遥测：确认已进入世界且没有暂停")
+x, y, z = int(me.x // 1), int(me.y // 1), int(me.z // 1)
+
+for dx in (-1, 0, 1):                   # 在南边 2 格处放一排
+    result = run("place_block", {"x": x + dx, "y": y, "z": z + 2})
+    print(result)
+    if "FAILED" in result:
+        break
+```
+
+运行：`python my_scripts/row.py`。单个动作也可以直接用命令行：`get_position`、`goto X Z`、`place_block X Y Z`（跟在 `python smart.py` 后面）。

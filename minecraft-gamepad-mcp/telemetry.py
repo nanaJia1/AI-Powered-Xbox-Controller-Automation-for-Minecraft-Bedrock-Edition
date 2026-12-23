@@ -54,6 +54,7 @@ class TelemetrySample:
     hit: tuple[int, int, int, str, str] | None
     age_s: float
     source_file: str
+    t_ms: float = 0.0  # BP 写这条记录的时间；0 = 旧版行为包
 
 
 # ---------------------------------------------------------------------------
@@ -207,15 +208,39 @@ def read_telemetry(max_age_s: float = 5.0) -> TelemetrySample | None:
             hit=hit,
             age_s=round(age_s, 3),
             source_file=str(log_path),
+            t_ms=float(data.get("t", 0)),
         )
     return None
 
 
 def poll_telemetry(settle_s: float = 0.16, max_age_s: float = 5.0) -> TelemetrySample | None:
-    """Sleep briefly for the 2-tick (100ms) script interval to flush, then read telemetry."""
+    """Return a sample written AFTER this call (i.e. after the last stick pulse).
+
+    ContentLog is buffered, sometimes by many seconds, so wait for a record
+    whose ``t`` is newer than this call (``MC_FRESH_TIMEOUT``, default 20s).
+    File mtime (``max_age_s``) is only used for old Behavior Packs without ``t``.
+    """
+    start_ms = time.time() * 1000.0
     if settle_s > 0:
         time.sleep(settle_s)
-    return read_telemetry(max_age_s=max_age_s)
+    timeout = float(os.environ.get("MC_FRESH_TIMEOUT", "20"))
+    deadline = time.monotonic() + timeout
+    while True:
+        sample = read_telemetry(max_age_s=1e12)
+        if sample is None:
+            print("  [telemetry] 日志里没有 MC_TEL 记录")
+            return None
+        if sample.t_ms == 0:
+            print("  [telemetry] 记录里没有时间戳：新行为包没装上")
+            return read_telemetry(max_age_s=max_age_s)
+        # +100ms = one 2-tick script interval after the pulse ended
+        if sample.t_ms >= start_ms + 100.0:
+            return sample
+        if time.monotonic() >= deadline:
+            lag = time.time() - sample.t_ms / 1000.0
+            print(f"  [telemetry] 等了 {timeout:.0f}s，最新记录仍是 {lag:.1f}s 前的")
+            return None
+        time.sleep(0.05)
 
 
 # ---------------------------------------------------------------------------

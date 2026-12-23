@@ -15,6 +15,7 @@ Improvements over the Codex original
 
 from __future__ import annotations
 
+import contextlib
 import json
 import pathlib
 import sys
@@ -275,6 +276,75 @@ TOOLS = [
 
 
 # ---------------------------------------------------------------------------
+# Auto-aim / auto-walk tools (closed loop, see smart.py)
+# ---------------------------------------------------------------------------
+
+def _xyz(*names: str) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "required": list(names),
+        "properties": {n: {"type": "integer"} for n in names},
+    }
+
+
+SMART_TOOLS = {"get_position", "goto", "place_block", "place_blocks"}
+
+TOOLS += [
+    {
+        "name": "get_position",
+        "description": "Current block position, facing, pitch and the block under the crosshair.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "goto",
+        "description": (
+            "Walk to the center of block column (x, z) in world coordinates, using "
+            "live position feedback. Straight line only (hops 1-block steps, no "
+            "path finding). Use this instead of move."
+        ),
+        "inputSchema": _xyz("x", "z"),
+    },
+    {
+        "name": "place_block",
+        "description": (
+            "Place the held block at world coordinates (x, y, z). Aims automatically "
+            "and only pulls the trigger when the crosshair is on a correct face. The "
+            "position must be within about 4 blocks and touch an existing block. "
+            "Use this instead of look + trigger."
+        ),
+        "inputSchema": _xyz("x", "y", "z"),
+    },
+    {
+        "name": "place_blocks",
+        "description": (
+            "Place up to 8 blocks in order from where you stand. Each item is [x, y, z]. "
+            "Place far or hidden ones (corners) before the ones that would cover them."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["blocks"],
+            "properties": {
+                "blocks": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {"type": "array", "items": {"type": "integer"},
+                              "minItems": 3, "maxItems": 3},
+                },
+            },
+        },
+    },
+]
+
+
+def call_smart(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    # stdout carries JSON-RPC, so send all progress prints to stderr
+    with contextlib.redirect_stdout(sys.stderr):
+        import smart
+        text = smart.run(name, args)
+    return {"content": [{"type": "text", "text": text}]}
+
+
+# ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
 
@@ -335,6 +405,8 @@ def main() -> None:
                 tool_args = params.get("arguments", {})
                 if tool_name == "combo":
                     reply(request_id, _handle_combo(tool_args.get("steps", [])))
+                elif tool_name in SMART_TOOLS:
+                    reply(request_id, call_smart(tool_name, tool_args))
                 else:
                     reply(request_id, call_tool(tool_name, tool_args))
             else:
