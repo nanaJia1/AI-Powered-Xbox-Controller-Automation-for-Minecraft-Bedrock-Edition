@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "minecraft-gamepad": {
-      "command": "python",
-      "args": ["C:\\Users\\rueho\\.gemini\\antigravity\\scratch\\minecraft-gamepad-mcp\\server.py"]
-    }
-  }
-}
