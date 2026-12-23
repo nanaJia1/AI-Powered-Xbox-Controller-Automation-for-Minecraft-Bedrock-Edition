@@ -41,8 +41,10 @@ from agent_tools import (
     capture_screen,
     check_abort,
     closed_loop_look_to,
+    ensure_live_telemetry,
     focus_and_resume_minecraft,
     send_gamepad,
+    telemetry_diagnose,
 )
 from telemetry import (
     FACE_NORMAL,
@@ -185,9 +187,11 @@ class PlayerState:
 class Controller:
     """Thin wrapper around send_gamepad with logging, dry-run, and telemetry support."""
 
-    def __init__(self, dry_run: bool = False, verbose: bool = True):
+    def __init__(self, dry_run: bool = False, verbose: bool = True,
+                 wait_telemetry: bool = True):
         self.dry_run = dry_run
         self.verbose = verbose
+        self.wait_telemetry = wait_telemetry
         self._total_actions = 0
         self.ms_per_block = MS_PER_BLOCK
         self.ms_per_90 = MS_PER_90DEG
@@ -202,11 +206,27 @@ class Controller:
         if saved.get("rate_half"):
             self.turn_rates["half"] = float(saved["rate_half"])
         self.has_telemetry = False
+        self._last_tele_check = 0.0
         if not dry_run:
             self.has_telemetry = read_telemetry(max_age_s=5.0) is not None
 
+    def check_telemetry_recovery(self) -> None:
+        """If we started in open-loop mode, re-probe telemetry periodically and
+        silently upgrade to closed-loop once the Behavior Pack starts flowing
+        again (e.g. the game finished loading / user un-paused mid-build)."""
+        if self.dry_run or self.has_telemetry:
+            return
+        now = time.monotonic()
+        if now - self._last_tele_check < 2.0:
+            return
+        self._last_tele_check = now
+        if read_telemetry(max_age_s=2.5) is not None:
+            self.has_telemetry = True
+            print("  [telemetry] BACK LIVE — upgraded to closed-loop mode mid-run.")
+
     def _send(self, name: str, args: dict) -> str:
         self._total_actions += 1
+        self.check_telemetry_recovery()
         if self.dry_run:
             msg = f"[DRY] {name}({args})"
             if self.verbose:
@@ -850,24 +870,18 @@ def run_calibration(ctrl: Controller, no_resume: bool = False, resume_wait: floa
     check_bridge()
 
     input("Stand on a flat open area, face South (Minecraft +Z), press Enter...")
-    ok, msg = focus_and_resume_minecraft(
-        resume_wait=resume_wait,
-        press_resume=not no_resume,
-        launch_if_missing=True,
-    )
-    print(msg)
-    if not ok:
-        print("WARNING: Minecraft window not found. Proceeding anyway...")
-    time.sleep(0.3)
     arm_escape_abort()
 
-    tel_sample = None
-    for _ in range(4):
-        tel_sample = read_telemetry(max_age_s=2.0)
-        if tel_sample is not None:
-            break
-        ABORT_EVENT.wait(0.4)
-        check_abort()
+    # Wait until telemetry is GENUINELY live (game actually ticking),
+    # instead of the old 1.6s probe that always lost the race against the
+    # "Resuming…" transition and falsely reported NOT LIVE / BUFFERED.
+    # Note: focus alone auto-resumes on modern Bedrock; blindly pressing
+    # Escape would OPEN the pause menu and freeze the log.
+    tel_sample, tel_msg = ensure_live_telemetry(
+        timeout=float(os.environ.get("MC_TELEMETRY_TIMEOUT", "25.0")),
+        allow_esc=not no_resume,
+    )
+    print(f"  [telemetry] {tel_msg}")
     ctrl.has_telemetry = tel_sample is not None
     state = PlayerState()
     b = Builder(ctrl, state)
@@ -1011,9 +1025,15 @@ def main() -> None:
         action="store_true",
         help="Start immediately without waiting for Enter",
     )
+    parser.add_argument(
+        "--no-wait-tel",
+        action="store_true",
+        help="Skip the adaptive telemetry-readiness wait (single quick probe only)",
+    )
     args = parser.parse_args()
 
-    ctrl = Controller(dry_run=args.dry_run, verbose=args.verbose)
+    ctrl = Controller(dry_run=args.dry_run, verbose=args.verbose,
+                      wait_telemetry=not args.no_wait_tel)
     state = PlayerState(facing=args.facing)
 
     if args.calibrate:
@@ -1030,33 +1050,31 @@ def main() -> None:
         check_bridge()
         if not args.no_prompt:
             input(
-                "Press Enter to begin (script will focus Minecraft, "
-                f"wait {args.resume_wait:.1f}s, and press Resume Game)..."
+                "Press Enter to begin (script will focus Minecraft and wait "
+                "until live telemetry confirms the world is actually ticking)..."
             )
-        print("Opening/focusing Minecraft window...")
-        ok, msg = focus_and_resume_minecraft(
-            resume_wait=args.resume_wait,
-            press_resume=not args.no_resume,
-            launch_if_missing=True,
-        )
-        print(msg)
-        if not ok:
-            print("WARNING: Minecraft window not found. Proceeding anyway...")
-        time.sleep(0.3)
         arm_escape_abort()
         print("Escape 急停监听已启动：运行中随时按 Esc 即可立即停止。")
-        tel_sample = None
-        for _ in range(4):
+        print("Opening/focusing Minecraft window and waiting for live telemetry…")
+        if ctrl.wait_telemetry:
+            # Long, adaptive readiness wait: focus, then poll until the BP log
+            # actually updates (game truly ticking). Nudges Escape only if the
+            # log stays frozen, so a stuck pause menu still gets resolved.
+            tel_sample, tel_msg = ensure_live_telemetry(
+                timeout=float(os.environ.get("MC_TELEMETRY_TIMEOUT", "25.0")),
+                allow_esc=not args.no_resume,
+            )
+            print(f"  [telemetry] {tel_msg}")
+        else:
             tel_sample = read_telemetry(max_age_s=2.0)
-            if tel_sample is not None:
-                break
-            ABORT_EVENT.wait(0.4)
-            check_abort()
+            if tel_sample is None:
+                print(telemetry_diagnose())
         ctrl.has_telemetry = tel_sample is not None
         if tel_sample is not None:
             print(f"Behavior Pack telemetry: ACTIVE (age={tel_sample.age_s}s, pos=({tel_sample.x:.2f},{tel_sample.y:.2f},{tel_sample.z:.2f}))")
         else:
             print("Behavior Pack telemetry: NOT LIVE / BUFFERED (using safe open-loop mode)")
+            print("  开环模式下仍会持续尝试切回闭环；确认已进世界、按 Esc 关闭暂停菜单后重新运行。")
         ctrl.level_camera()
 
     try:

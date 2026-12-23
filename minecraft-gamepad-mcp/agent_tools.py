@@ -14,6 +14,7 @@ import uuid
 from PIL import ImageGrab
 
 from telemetry import (
+    find_content_logs,
     install_behavior_pack,
     poll_telemetry,
     read_telemetry,
@@ -31,6 +32,13 @@ RESPONSES = QUEUE_DIR / "responses"
 # ---------------------------------------------------------------------------
 ABORT_EVENT = threading.Event()
 _ESC_WATCHER_STARTED = False
+_ESC_SUPPRESS_UNTIL = 0.0
+
+
+def suppress_escape_watch(seconds: float = 0.4) -> None:
+    """Ignore physical-looking Escape for *seconds* (script's own synthetic nudge)."""
+    global _ESC_SUPPRESS_UNTIL
+    _ESC_SUPPRESS_UNTIL = max(_ESC_SUPPRESS_UNTIL, time.monotonic() + seconds)
 
 
 def arm_escape_abort() -> None:
@@ -50,6 +58,9 @@ def arm_escape_abort() -> None:
         GetAsyncKeyState.restype = ctypes.c_short
         while not ABORT_EVENT.is_set():
             if GetAsyncKeyState(0x1B) & 0x8000:
+                if time.monotonic() < _ESC_SUPPRESS_UNTIL:
+                    time.sleep(0.05)
+                    continue
                 ABORT_EVENT.set()
                 try:
                     send_gamepad("neutral", {}, timeout=2.0)
@@ -398,6 +409,198 @@ def send_gamepad(name: str, args: dict | None = None, timeout: float = 15.0) -> 
     return response
 
 
+# ---------------------------------------------------------------------------
+# Robust telemetry readiness (fixes false "NOT LIVE / BUFFERED" at startup)
+# ---------------------------------------------------------------------------
+
+def _mc_tel_snapshot() -> tuple | None:
+    """Return (log_path, size, mc_tel_line_count) for the newest ContentLog, or None.
+
+    ContentLog is written with buffering, so file mtime can lag the game by
+    seconds and the last line may be truncated mid-JSON.  Liveness is therefore
+    measured by whether new MC_TEL records keep APPEARING, not by timestamps.
+    """
+    logs = find_content_logs()
+    if not logs:
+        return None
+    path = logs[0]
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            read_len = min(size, 65536)
+            fh.seek(size - read_len)
+            chunk = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+    return path, size, chunk.count("MC_TEL")
+
+
+def wait_telemetry_after_pulse(
+    timeout_s: float = 2.5,
+    poll_s: float = 0.1,
+) -> tuple:
+    """Wait until a NEW MC_TEL record appears in the ContentLog.
+
+    ContentLog flushes in delayed batches, so file mtime can lag the running
+    game by several seconds — timestamp-based freshness checks misfire mid-run
+    and falsely report "lost telemetry" while the world is actually ticking.
+    The Behavior Pack writes at least one record every 0.5s while ticking, so
+    growth of the MC_TEL record count is the only reliable liveness signal.
+
+    Returns ``(newest_sample_or_None, game_alive)``.  ``game_alive`` is False
+    when the log stayed frozen for the whole window (world paused / not running).
+    """
+    snap0 = _mc_tel_snapshot()
+    n0 = snap0[2] if snap0 else -1
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        time.sleep(poll_s)
+        snap = _mc_tel_snapshot()
+        if snap and snap[2] > n0:
+            sample = read_telemetry(max_age_s=1e12)
+            if sample is not None:
+                return sample, True
+    return read_telemetry(max_age_s=1e12), False
+
+
+def ensure_live_telemetry(
+    timeout: float = 25.0,
+    poll_s: float = 0.5,
+    esc_after_s: float = 8.0,
+    max_esc: int = 2,
+    allow_esc: bool = True,
+    focus: bool = True,
+) -> tuple:
+    """Focus Minecraft and wait until Behavior Pack telemetry is genuinely live.
+
+    Why the old probe always failed
+    -------------------------------
+    * The old flow pressed Escape on focus.  Modern Bedrock (1.21.70+) already
+      auto-resumes when the window regains focus, so that keypress OPENS the
+      pause menu instead -> the world stops ticking -> nothing arrives.
+    * It then waited only 4 x 0.4s = 1.6s, shorter than the "Resuming…"
+      transition and chunk load time, and it also mis-handled the ContentLog's
+      write buffering (mtime can lag several seconds, last line can be partial).
+
+    New strategy: focus WITHOUT pressing Escape, then wait until new MC_TEL
+    records actually appear in the log (the BP writes a 0.5s heartbeat whenever
+    the game ticks, so any growth proves the world is running).  Escape is only
+    nudged if the log stays frozen well past normal load time, up to
+    ``max_esc`` times.
+
+    Returns ``(sample_or_None, message)``.
+    """
+    snap = _mc_tel_snapshot()
+    if snap is None:
+        return None, (
+            "No Minecraft ContentLog file found. Enable it once with:\n"
+            "  python agent_tools.py install-bp --attach --enable-log\n"
+            "then FULLY restart Minecraft (content_log_file only applies after a restart)."
+        )
+
+    user32 = ctypes.windll.user32
+    if focus:
+        ok, msg = focus_and_resume_minecraft(
+            wait_seconds=10.0,
+            resume_wait=0.3,
+            press_resume=False,      # <-- do NOT press Escape first
+            launch_if_missing=True,
+        )
+        if not ok:
+            return None, f"{msg}  Open your world and retry."
+
+    start = time.monotonic()
+    deadline = start + timeout
+    baseline = _mc_tel_snapshot()
+    baseline_count = baseline[2] if baseline else 0
+    esc_presses = 0
+    next_esc_at = start + esc_after_s
+
+    while time.monotonic() < deadline:
+        sample = read_telemetry(max_age_s=1.0)
+        if sample is None:
+            sample = read_telemetry(max_age_s=1e12)
+            had_fresh = False
+        else:
+            had_fresh = True
+
+        now = _mc_tel_snapshot()
+        grew = bool(now) and now[2] > baseline_count
+        if now and (had_fresh or grew) and sample is not None:
+            waited = time.monotonic() - start
+            via = "log heartbeat" if grew else "fresh log"
+            return sample, (
+                f"telemetry live after {waited:.1f}s via {via} "
+                f"({now[2] - baseline_count} new MC_TEL records, "
+                f"pos=({sample.x:.2f},{sample.y:.2f},{sample.z:.2f}) "
+                f"yaw={sample.yaw:.1f} pitch={sample.pitch:.1f})"
+            )
+
+        time.sleep(poll_s)
+        if allow_esc and esc_presses < max_esc and time.monotonic() >= next_esc_at:
+            # No new records well past normal load time -> likely stuck on the
+            # pause menu. Nudge Escape once, then keep waiting.
+            esc_presses += 1
+            focus_minecraft()
+            time.sleep(0.15)
+            suppress_escape_watch(0.4)
+            _send_key(user32, 0x1B)  # VK_ESCAPE = Resume Game
+            baseline = _mc_tel_snapshot()
+            baseline_count = baseline[2] if baseline else 0
+            next_esc_at = time.monotonic() + esc_after_s
+            print(
+                f"  [telemetry] no new MC_TEL records for {esc_after_s:.0f}s — "
+                f"pressed Escape to resume (attempt {esc_presses}/{max_esc}), still waiting…"
+            )
+
+    return None, (
+        f"Telemetry still not live after {timeout:.0f}s (no new MC_TEL records appeared; "
+        f"Escape nudged {esc_presses}x). The world is almost certainly not running.\n"
+        + telemetry_diagnose()
+    )
+
+
+def telemetry_diagnose() -> str:
+    """Explain WHY telemetry is not live, with a concrete fix per case."""
+    logs = find_content_logs()
+    if not logs:
+        return (
+            "  [diag] ContentLog file not found.\n"
+            "         -> content_log_file:1 not enabled, or Minecraft not fully\n"
+            "            restarted after enabling it.\n"
+            "         Fix: python agent_tools.py install-bp --attach --enable-log"
+            "   (then restart Minecraft)"
+        )
+    log = logs[0]
+    try:
+        age = time.time() - log.stat().st_mtime
+    except OSError:
+        age = -1.0
+    sample = read_telemetry(max_age_s=1e12)
+    if sample is None:
+        return (
+            f"  [diag] ContentLog found ({log}) but has NO MC_TEL lines.\n"
+            "         -> mc_telemetry_bp is not attached to THIS world, or its script\n"
+            "            failed to load.\n"
+            "         Fix: python agent_tools.py install-bp --attach, re-enter the world,\n"
+            "              and check world settings -> Behaviour Packs -> MC Telemetry Bridge."
+        )
+    lines = [
+        f"  [diag] MC_TEL lines exist (log last written {age:.1f}s ago, "
+        f"last pos=({sample.x:.2f},{sample.y:.2f},{sample.z:.2f}))."
+    ]
+    if read_telemetry(max_age_s=1.0) is None:
+        lines.append(
+            "  [diag] Log is NOT updating right now -> the game is paused\n"
+            "         (pause menu open / world still loading / not focused).\n"
+            "         The builder now waits for the game to tick before starting;\n"
+            "         if you see this repeatedly, enter the world and close the pause menu first."
+        )
+    else:
+        lines.append("  [diag] Telemetry IS live right now.")
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Minecraft Controller & Vision CLI")
     subparsers = parser.add_subparsers(dest="cmd", required=True)
@@ -482,6 +685,17 @@ def main():
     p_bp = subparsers.add_parser("install-bp", help="Install mc_telemetry_bp Behavior Pack")
     p_bp.add_argument("--attach", action="store_true", help="Attach BP to the most recently modified world")
     p_bp.add_argument("--enable-log", action="store_true", help="Set content_log_file:1 in Minecraft options.txt")
+
+    # waittel helper — block until telemetry is truly live (standalone readiness gate)
+    p_wait = subparsers.add_parser(
+        "waittel",
+        help="Focus Minecraft and block until Behavior Pack telemetry is genuinely live",
+    )
+    p_wait.add_argument("--timeout", type=float, default=18.0, help="Max seconds to wait (default 18)")
+    p_wait.add_argument("--no-esc", action="store_true", help="Never press Escape, only wait")
+
+    # diag helper — explain why telemetry is not working
+    subparsers.add_parser("diag", help="Diagnose why Behavior Pack telemetry is not live")
 
     args = parser.parse_args()
 
@@ -597,6 +811,16 @@ def main():
             enable_content_log=args.enable_log,
         ):
             print(line)
+
+    elif args.cmd == "waittel":
+        sample, msg = ensure_live_telemetry(
+            timeout=args.timeout, allow_esc=not args.no_esc
+        )
+        print(msg)
+        sys.exit(0 if sample is not None else 1)
+
+    elif args.cmd == "diag":
+        print(telemetry_diagnose())
 
 
 if __name__ == "__main__":
